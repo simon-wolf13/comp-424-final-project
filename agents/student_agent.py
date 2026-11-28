@@ -3,16 +3,21 @@
 from agents.agent import Agent
 from store import register_agent
 from helpers import (Move, get_valid_moves, execute_move, check_winner,
-                     check_endgame, random_move, copy_state, top_view, render_text)
+                     check_endgame, random_move, copy_state, top_view, render_text, LINES)
 from constants import *
+import constants 
 import numpy as np
 import time
 import math
 
 PRUNING_TIME = 0.5
-TIME_BUDGET = 1.9
-PRUNING = False
+TIME_BUDGET = 1.6
+PRUNING = True
 RNG = np.random.default_rng()
+MAX_DEPTH = 15
+SCORE_WEIGHT = 20
+
+SIZE_Weight = {SMALL: 1, MEDIUM: 1.5, LARGE: 2}
 
 def reward_function(winner):
     if winner == PLAYER_1:
@@ -21,6 +26,124 @@ def reward_function(winner):
         return 0
     else:
         return 0.5
+
+def line_has_obstacle(owners, line):
+    for (r,c) in line:
+        if owners[r][c] == OBSTACLE:
+            return True
+    return False
+
+def largest_tile_player(player, reserves,owners, sizes):
+    ''' Find max size avaliable in player reserves.'''
+
+    max_size = -1
+
+    if reserves[player, LARGE] != 0:
+        return LARGE
+    elif reserves[player, MEDIUM] != 0:
+        max_size = MEDIUM
+    elif reserves[player, SMALL] != 0:
+        max_size = SMALL
+
+    if constants.ALLOW_MOVES: #only run if moving tiles is allowed
+        for r in range(BOARD_SIZE):
+            for c in range(BOARD_SIZE):
+                size = sizes[r][c]
+                if owners[r][c] != player:
+                    continue
+                elif size == LARGE:
+                    return LARGE
+                elif size > max_size:
+                    max_size = size
+    return max_size
+
+def complete_line(owners, p):
+    """ Determines if a sqaure will complete player's line"""
+    l = constants.WIN_LENGTH
+    winning = set()
+    for lines in LINES[l]:
+        count = 0
+        for (r,c) in lines:
+            if owners[r,c] == p:
+                count += 1
+        if count == l-1:
+            for (r,c) in lines:
+                if owners[r,c] != OBSTACLE and owners[r,c] != p:
+                    winning.add((r,c))
+    return winning
+
+
+def score_line(line, owners, sizes,to_move, reach):
+    """ Scores how promising a line is for PLAYER 1 based on 
+        number of tiles, size of tiles, and avaliable tiles.
+
+        To match other functions scored using P1 as reference frame.
+    """
+    length = len(line)
+    p1_pieces = 0
+    p1_weight = 0
+    p2_weight = 0
+    p2_pieces = 0
+
+    for (r,c) in line:
+        owner = owners[r][c]
+        size = sizes[r][c]
+        if owner == PLAYER_1:
+            p1_pieces += 1
+            p1_weight += SIZE_Weight[size]
+        elif owner == PLAYER_2:
+            p2_pieces += 1
+            p2_weight += SIZE_Weight[size]
+
+    score = 0.0
+  
+
+    if p1_pieces > 0 and p2_pieces == 0:
+        #exponentiate score with more pieces but reduce if pieces small
+        score += (3 **p1_pieces - 1) * p1_weight/p1_pieces
+    elif p1_pieces == 0 and p2_pieces > 0:
+        score -= (3**p2_pieces - 1) *p2_weight/p2_pieces
+
+
+    if p1_pieces == (length - 1) and reach[PLAYER_1] >= 0:
+        if p2_pieces == 0 or SIZE_Weight[reach[PLAYER_1]] >  p2_weight:
+            #Next move can win p1 the game, still favorable if not their move
+            score+= 40 if to_move == PLAYER_1 else 10
+    
+    if p2_pieces == (length - 1) and reach[PLAYER_2] >= 0:
+        if p1_pieces == 0 or SIZE_Weight[reach[PLAYER_1]] > p1_weight:
+            score-=40 if to_move == PLAYER_2 else 10
+    
+
+    return score
+    
+        
+
+def evaluate_state(board, reserves, p_to_move):
+    """Evaluate the state and return a score for the current player.
+    
+       Returns score from perspective of player 1"""
+
+    owners, sizes = top_view(board)
+    l = constants.WIN_LENGTH
+    owners = owners.tolist()
+    sizes = sizes.tolist()
+
+    reach = {PLAYER_1: largest_tile_player(PLAYER_1, reserves, owners, sizes),
+             PLAYER_2: largest_tile_player(PLAYER_2, reserves, owners, sizes )}
+
+    score = 0.0
+
+    for line in LINES[l]:
+        if line_has_obstacle(owners, line):
+            continue
+
+        score += score_line(line, owners, sizes, p_to_move, reach)
+
+    score += SIZE_Weight[LARGE] * reserves[PLAYER_1, LARGE]
+    score -= SIZE_Weight[LARGE] * reserves[PLAYER_2, LARGE]
+
+    return score
 
     
 @register_agent("student_agent")          # do not change this string
@@ -44,7 +167,7 @@ class StudentAgent(Agent):
 
         # PLAN : Use random_agent.py for default policy, we can improve on default policy later. 
 
-
+        print("RUNNING: PRUNING =", PRUNING, "TIME_BUDGET =", TIME_BUDGET)
 
         start = time.perf_counter()
         # ALLOW_MOVES and WIN_LENGTH (from constants) are the rule flags of this game.
@@ -111,6 +234,7 @@ class StudentAgent(Agent):
         for i, (mv, child) in enumerate(candidate_moves):
             if time.perf_counter() - start > PRUNING_TIME:
                 safe.extend(candidate_moves[i:])
+                print("pruning timed out after", i, "of", len(candidate_moves), "moves")
                 break
             if not self.opponent_wins_next(child):
                 safe.append((mv, child))
@@ -146,7 +270,25 @@ class MCTS:
     def get_move(self, safe_moves, time_limit):
         #TODO : implement move pruning (safe moves are being passed, but not being used currently). Need to remove every child node of the root from the tree before calling TP
         #HACK : passing an argument for max iter forces that many iterations, keep at 0 for time constraint
+        if PRUNING:
+            self.prune_root(set(mv for mv, _ in safe_moves))
         return self.Tree_policy(time_limit, max_iter = 0)
+
+
+    def prune_root(self, allowed):
+        root = self.root
+        root.get_untried_moves()
+
+        root.untried_moves = [mv for mv in root.untried_moves if mv in allowed]
+
+        kept_children = []
+
+        for child in root.children:
+            if child.move in allowed:
+                kept_children.append(child)
+
+        root.children = kept_children
+
 
 
     def Tree_policy(self, time_limit, max_iter = 0):
@@ -154,8 +296,8 @@ class MCTS:
         iterations = 0
         while (time.perf_counter() < time_limit or iterations < max_iter):
             curr = self.select_node()
-            result = self.random_rollout(curr)
-            self.backpropagate(curr, winner=result)
+            result = self.truncated_rollout(curr)
+            self.backpropagate(curr, result)
             iterations += 1
     
         print("tree size", self.root.count_nodes())
@@ -191,11 +333,10 @@ class MCTS:
                 current = max(current.children, key=lambda c: c.get_node_score())
         return current
 
-    def backpropagate(self, node, winner):
+    def backpropagate(self, node, reward):
 
         "'Award points to nodes depending on if terminal node is winning for that player'"
 
-        reward = reward_function(winner)
         mover = node.state.opponent #opponent of the node's player is the one who made the last move
         reward_node = reward if mover == PLAYER_1 else 1 - reward
 
@@ -218,7 +359,49 @@ class MCTS:
         Covered pieces
         Pieces in reserve
         """
-        raise NotImplemented
+        if (curr.over):
+            return reward_function(curr.winner)
+
+        state = curr.state.copy()
+        for _ in range(MAX_DEPTH):
+            move = self.rollout_move(state)
+            if move is None:
+                return reward_function(state.opponent)
+            state.apply_move(move)
+            winner = check_winner(state.board, state.opponent)
+            if winner != 0:
+                return reward_function(winner)
+
+
+        score = evaluate_state(state.board, state.reserves, state.player) / SCORE_WEIGHT
+        score = max(-20.0, min(20.0, score)) #prevent under/overflow
+        score_to_0_1 = 1 / (1 + math.exp(-score))
+        return score_to_0_1
+
+    def rollout_move(self, state):
+        moves = get_valid_moves(state.board, state.reserves, state.player)
+        if not moves:
+            return None
+
+        player, opponent = state.player, state.opponent
+        owners, _ = top_view(state.board)
+
+        #if move leads to a winning move return it in rollout immediately
+        winning_squares =  complete_line(owners, player)
+        for mv in moves:
+            if mv.dest in winning_squares:
+                test = state.copy()
+                test.apply_move(mv)
+                (_, winner, _) = test.isTerminal()
+                if winner == player:
+                    return mv
+
+        return moves[int(self.rng.integers(len(moves)))]
+        
+
+
+
+    
 
     def random_rollout(self, curr):
         """plays random moves for both sides until we reach the end of a game, returns the winning player's number"""
@@ -233,7 +416,7 @@ class MCTS:
             state.apply_move(move)
             winner = check_winner(state.board, state.opponent)
             if winner != 0:
-                return winner
+                return reward_function(winner)
 
         endgame = check_endgame(state.board, state.reserves, state.player, state.ply)
         return endgame[1]
