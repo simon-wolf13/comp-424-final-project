@@ -198,8 +198,8 @@ class StudentAgent(Agent):
                     #print("Root children : ", len(self.mcts.root.children))
                     self.mcts.find_state(current_state)
                 # mcts = MCTS(root_state, safe_moves).Tree_policy(time_limit=start + TIME_BUDGET)
-                    move = self.mcts.get_move(safe_moves, time_limit = start + TIME_BUDGET)
-                    return move
+                move = self.mcts.get_move(safe_moves, time_limit = start + TIME_BUDGET)
+                return move
         except Exception as e:
             traceback.print_exc()
             return random_move(board, reserves, player)
