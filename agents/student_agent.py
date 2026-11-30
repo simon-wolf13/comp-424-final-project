@@ -9,6 +9,7 @@ import constants
 import numpy as np
 import time
 import math
+import traceback
 
 PRUNING_TIME = 0.5
 TIME_BUDGET = 1.6
@@ -111,7 +112,7 @@ def score_line(line, owners, sizes,to_move, reach):
             score+= 40 if to_move == PLAYER_1 else 10
     
     if p2_pieces == (length - 1) and reach[PLAYER_2] >= 0:
-        if p1_pieces == 0 or SIZE_Weight[reach[PLAYER_1]] > p1_weight:
+        if p1_pieces == 0 or SIZE_Weight[reach[PLAYER_2]] > p1_weight:
             score-=40 if to_move == PLAYER_2 else 10
     
 
@@ -167,7 +168,8 @@ class StudentAgent(Agent):
 
         # PLAN : Use random_agent.py for default policy, we can improve on default policy later. 
 
-        print("RUNNING: PRUNING =", PRUNING, "TIME_BUDGET =", TIME_BUDGET)
+        #print("RUNNING: PRUNING =", PRUNING, "TIME_BUDGET =", TIME_BUDGET)
+        #print("Win Length =", constants.WIN_LENGTH)
 
         start = time.perf_counter()
         # ALLOW_MOVES and WIN_LENGTH (from constants) are the rule flags of this game.
@@ -190,19 +192,17 @@ class StudentAgent(Agent):
                     # If root is none we start tree from scratch
                     self.mcts.root = Node(current_state)
                 else:
-                    print("Current state : \n"  , current_state)
-                    print("Root state: \n"  , self.mcts.root.state)
-                    print("Root move: " , self.mcts.root.move)
-                    print("Root children : ", len(self.mcts.root.children))
-                    print("Tree discarded") if not self.mcts.find_state(current_state) else print("Tree preserved")
+                    #print("Current state : \n"  , current_state)
+                    #print("Root state: \n"  , self.mcts.root.state)
+                    #print("Root move: " , self.mcts.root.move)
+                    #print("Root children : ", len(self.mcts.root.children))
+                    self.mcts.find_state(current_state)
                 # mcts = MCTS(root_state, safe_moves).Tree_policy(time_limit=start + TIME_BUDGET)
-                move = self.mcts.get_move(safe_moves, time_limit = start + TIME_BUDGET)
-                return move
+                    move = self.mcts.get_move(safe_moves, time_limit = start + TIME_BUDGET)
+                    return move
         except Exception as e:
-            tb = e.__traceback__how
-            while tb.tb_next is not None:
-                tb = tb.tb_next
-            print("step failed:", type(e).__name__, e, "at line", tb.tb_lineno)
+            traceback.print_exc()
+            return random_move(board, reserves, player)
         return random_move(board, reserves, player)
 
 
@@ -303,7 +303,7 @@ class MCTS:
         print("tree size", self.root.count_nodes())
         best_move_node = self.select_best_move()
         self.set_new_root(best_move_node)
-        print(" iterations", iterations)
+        #print(" iterations", iterations)
 
         return best_move_node.move
 
@@ -329,8 +329,9 @@ class MCTS:
             current.get_untried_moves()
             if current.untried_moves:
                 return current.expand()
-            else:
-                current = max(current.children, key=lambda c: c.get_node_score())
+            if not current.children:
+                return current
+            current = max(current.children, key=lambda c: c.get_node_score())
         return current
 
     def backpropagate(self, node, reward):
@@ -424,7 +425,7 @@ class MCTS:
 
 class Node:
     """A node representing a state in the Monte Carlo search tree."""
-    C =0.7
+    C =0.5
 
     def __init__(self, state, parent=None, move=None):
         self.state : State = state
