@@ -34,8 +34,9 @@ def line_has_obstacle(owners, line):
             return True
     return False
 
-def largest_tile_player(player, reserves,owners, sizes):
-    ''' Find max size avaliable in player reserves.'''
+def largest_tile_player(player, reserves,owners, sizes, exclude=()):
+    ''' Find max size avaliable in player reserves or movable from the board.
+        Board pieces on cells in `exclude` are skipped'''
 
     max_size = -1
 
@@ -50,7 +51,7 @@ def largest_tile_player(player, reserves,owners, sizes):
         for r in range(BOARD_SIZE):
             for c in range(BOARD_SIZE):
                 size = sizes[r][c]
-                if owners[r][c] != player:
+                if owners[r][c] != player or (r, c) in exclude:
                     continue
                 elif size == LARGE:
                     return LARGE
@@ -73,8 +74,23 @@ def complete_line(owners, p):
                     winning.add((r,c))
     return winning
 
+def can_complete_line(player, line, owners, sizes, reserves):
+    """True if `player` owns all but one cell of `line` and has a piece (from the reserve,
+    or on the board outside this line) big enough to go on the missing cell."""
+    gap = None
+    for (r, c) in line:
+        if owners[r][c] != player:
+            if gap is not None:
+                return False
+            gap = (r, c)
+    if gap is None:
+        return False
+    gap_size = sizes[gap[0]][gap[1]]  # -1 when empty
+    reach = largest_tile_player(player, reserves, owners, sizes, exclude=line)
+    return reach > gap_size
 
-def score_line(line, owners, sizes,to_move, reach):
+
+def score_line(line, owners, sizes,to_move, reserves):
     """ Scores how promising a line is for PLAYER 1 based on 
         number of tiles, size of tiles, and avaliable tiles.
 
@@ -106,15 +122,13 @@ def score_line(line, owners, sizes,to_move, reach):
         score -= (3**p2_pieces - 1) *p2_weight/p2_pieces
 
 
-    if p1_pieces == (length - 1) and reach[PLAYER_1] >= 0:
-        if p2_pieces == 0 or SIZE_Weight[reach[PLAYER_1]] >  p2_weight:
+    if p1_pieces == (length - 1) and can_complete_line(PLAYER_1, line, owners, sizes, reserves):
             #Next move can win p1 the game, still favorable if not their move
             score+= 40 if to_move == PLAYER_1 else 10
     
-    if p2_pieces == (length - 1) and reach[PLAYER_2] >= 0:
-        if p1_pieces == 0 or SIZE_Weight[reach[PLAYER_2]] > p1_weight:
+    if p2_pieces == (length - 1) and can_complete_line(PLAYER_2, line, owners, sizes, reserves):
             score-=40 if to_move == PLAYER_2 else 10
-    
+
 
     return score
     
@@ -139,7 +153,7 @@ def evaluate_state(board, reserves, p_to_move):
         if line_has_obstacle(owners, line):
             continue
 
-        score += score_line(line, owners, sizes, p_to_move, reach)
+        score += score_line(line, owners, sizes, p_to_move, reserves)
 
     score += SIZE_Weight[LARGE] * reserves[PLAYER_1, LARGE]
     score -= SIZE_Weight[LARGE] * reserves[PLAYER_2, LARGE]
@@ -300,7 +314,7 @@ class MCTS:
             self.backpropagate(curr, result)
             iterations += 1
     
-        print("tree size", self.root.count_nodes())
+        #print("tree size", self.root.count_nodes())
         best_move_node = self.select_best_move()
         self.set_new_root(best_move_node)
         #print(" iterations", iterations)
