@@ -17,16 +17,29 @@ PRUNING = True
 RNG = np.random.default_rng()
 MAX_DEPTH = 15
 SCORE_WEIGHT = 20
+DRAW_VALUE = 0.4    
+FORK_ATTACK_TIME = 0.25   
+FORK_DEFENSE_TIME = 0.4  
 
 SIZE_Weight = {SMALL: 1, MEDIUM: 1.5, LARGE: 2}
 
-def reward_function(winner):
+def reward_function(winner, me):
     if winner == PLAYER_1:
         return 1
     elif winner == PLAYER_2:
         return 0
     else:
-        return 0.5
+        return DRAW_VALUE if me == PLAYER_1 else 1 - DRAW_VALUE
+
+
+def apply_fast(board, reserves, player, move):
+    """Play a move already known to be legal, changing the arrays
+    in place. Same effect as helpers.execute_move, without re-checking that the move is legal."""
+    if move.src is None:
+        reserves[player, move.size] -= 1
+    else:
+        board[move.src[0], move.src[1], move.size] = EMPTY
+    board[move.dest[0], move.dest[1], move.size] = player
 
 def line_has_obstacle(owners, line):
     for (r,c) in line:
@@ -60,19 +73,74 @@ def largest_tile_player(player, reserves,owners, sizes, exclude=()):
     return max_size
 
 def complete_line(owners, p):
-    """ Determines if a sqaure will complete player's line"""
+    """ Squares that would complete one of player p's lines (p tops every other square of it).
+        `owners` is the owners grid as nested Python lists (top_view(board)[0].tolist()),
+        which is much faster to index than the numpy array."""
     l = constants.WIN_LENGTH
     winning = set()
     for lines in LINES[l]:
         count = 0
         for (r,c) in lines:
-            if owners[r,c] == p:
+            if owners[r][c] == p:
                 count += 1
         if count == l-1:
             for (r,c) in lines:
-                if owners[r,c] != OBSTACLE and owners[r,c] != p:
+                if owners[r][c] != OBSTACLE and owners[r][c] != p:
                     winning.add((r,c))
     return winning
+
+def threat_squares(board, reserves, p):
+    """The squares where player p has a move that wins at once (verified with check_winner,
+    so a move that uncovers an opponent line does not count)."""
+    candidates = complete_line(top_view(board)[0].tolist(), p)
+    if not candidates:
+        return set()
+    found = set()
+    for mv in get_valid_moves(board, reserves, p):
+        if mv.dest in candidates and mv.dest not in found:
+            b, r = copy_state(board, reserves)
+            apply_fast(b, r, p, mv)
+            if check_winner(b, p) == p:
+                found.add(mv.dest)
+    return found
+
+
+def wins_now(board, reserves, p):
+    """True if player p (to move) has a move that wins at once."""
+    candidates = complete_line(top_view(board)[0].tolist(), p)
+    if not candidates:
+        return False
+    for mv in get_valid_moves(board, reserves, p):
+        if mv.dest in candidates:
+            b, r = copy_state(board, reserves)
+            apply_fast(b, r, p, mv)
+            if check_winner(b, p) == p:
+                return True
+    return False
+
+
+def is_forced_win(board, reserves, attacker, deadline):
+    """The defender is to move. True if EVERY defender reply leaves the attacker
+    a move that wins at once (a fork: the defender cannot stop both threats).
+    Returns False if the deadline passes before this is proven."""
+    defender = 3 - attacker
+    replies = get_valid_moves(board, reserves, defender)
+    if not replies:
+        return bool(constants.ALLOW_MOVES)      # no legal move: the defender loses
+    for mv in replies:
+        if time.perf_counter() > deadline:
+            return False
+        b, r = copy_state(board, reserves)
+        apply_fast(b, r, defender, mv)
+        w = check_winner(b, defender)
+        if w == defender:
+            return False                        # the defender wins first
+        if w == attacker:
+            continue                            # the reply uncovered the attacker's line
+        if not wins_now(b, r, attacker):
+            return False                        # this reply stops every threat
+    return True
+
 
 def can_complete_line(player, line, owners, sizes, reserves):
     """True if `player` owns all but one cell of `line` and has a piece (from the reserve,
@@ -144,9 +212,6 @@ def evaluate_state(board, reserves, p_to_move):
     owners = owners.tolist()
     sizes = sizes.tolist()
 
-    reach = {PLAYER_1: largest_tile_player(PLAYER_1, reserves, owners, sizes),
-             PLAYER_2: largest_tile_player(PLAYER_2, reserves, owners, sizes )}
-
     score = 0.0
 
     for line in LINES[l]:
@@ -192,6 +257,7 @@ class StudentAgent(Agent):
         # TODO: replace with your search. Keep (time.perf_counter() - start) < STEP_TIME_LIMIT - margin.
         ply = 2* self.myturns + (player - 1)
         self.myturns += 1
+        self.mcts.me = player   # rewards for draws depend on which player we are
         try:
             current_state = State(board, reserves, player, opponent, ply)
             if PRUNING:
@@ -201,6 +267,13 @@ class StudentAgent(Agent):
 
             if forced_mv is not None:
                 return forced_mv
+            if safe_moves and PRUNING:
+                # A move that creates threats the opponent cannot all stop wins the game: play it.
+                fork_mv = self.find_fork(safe_moves, player, ply)
+                if fork_mv is not None:
+                    return fork_mv
+                # Drop moves that let the opponent build such a fork against us.
+                safe_moves = self.avoid_opponent_forks(safe_moves, player, ply)
             if safe_moves:
                 if (self.mcts.root == None):
                     # If root is none we start tree from scratch
@@ -259,12 +332,79 @@ class StudentAgent(Agent):
         return None, safe
 
 
+    def find_fork(self, safe_moves, player, ply):
+        """Return a safe move after which we win by force, or None. Moves that create more threats are tried first."""
+        # We must still be able to win before the turn limit: our move, their reply, our win.
+        if ply + 2 >= MAX_PLIES:
+            return None
+        deadline = time.perf_counter() + FORK_ATTACK_TIME
+        scored = []
+        for mv, child in safe_moves:
+            if time.perf_counter() > deadline:
+                break
+            n = len(threat_squares(child.board, child.reserves, player))
+            if n:
+                scored.append((n, mv, child))
+        scored.sort(key=lambda t: -t[0])
+        for n, mv, child in scored:
+            if time.perf_counter() > deadline:
+                break
+            if is_forced_win(child.board, child.reserves, player, deadline):
+                return mv
+        return None
+
+    def avoid_opponent_forks(self, safe_moves, player, ply):
+        """Remove moves after which the opponent has a reply that forks us (creates at least two
+        winning squares that we cannot all stop). If every move allows a fork, or the time runs
+        out, the moves not proven bad are kept."""
+        opponent = 3 - player
+        if ply + 3 >= MAX_PLIES:
+            return safe_moves
+        deadline = time.perf_counter() + FORK_DEFENSE_TIME
+        kept = []
+        for i, (mv, child) in enumerate(safe_moves):
+            if time.perf_counter() > deadline:
+                kept.extend(safe_moves[i:])         # not checked: keep them
+                break
+            if not self.opponent_can_fork(child, opponent, deadline):
+                kept.append((mv, child))
+        return kept if kept else safe_moves
+
+    def opponent_can_fork(self, state, opponent, deadline):
+        """state: the position after our move, opponent to move. True if some opponent reply
+        creates two or more winning squares and leaves us no defence."""
+        me = 3 - opponent
+        for mv in get_valid_moves(state.board, state.reserves, opponent):
+            if time.perf_counter() > deadline:
+                return False
+            b, r = copy_state(state.board, state.reserves)
+            apply_fast(b, r, opponent, mv)
+            if check_winner(b, opponent) != 0:
+                continue        # an immediate win was ruled out already; a reveal of our line is good for us
+            # Cheap filter: one threat square can be taken by us, so a fork needs at least two.
+            candidates = complete_line(top_view(b)[0].tolist(), opponent)
+            if len(candidates) < 2:
+                continue
+            if len(threat_squares(b, r, opponent)) < 2:
+                continue
+            if wins_now(b, r, me):
+                continue        # we would win first
+            if is_forced_win(b, r, opponent, deadline):
+                return True
+        return False
+
     def opponent_wins_next(self, state):
         """Check if the opponent can win in their next move."""
         p = state.player #from perspective of the opponent
+        # Only a move onto a square that completes one of their lines can win at once.
+        winning_squares = complete_line(top_view(state.board)[0].tolist(), p)
+        if not winning_squares:
+            return False
         for opponent_move in get_valid_moves(state.board, state.reserves, p):
+            if opponent_move.dest not in winning_squares:
+                continue
             b,r  = copy_state(state.board, state.reserves)
-            execute_move(b, r, p, opponent_move)
+            apply_fast(b, r, p, opponent_move)
             if check_winner(b,p) == p:
                 return True
         return False
@@ -275,7 +415,8 @@ class MCTS:
     def __init__(self):
         # root init is done in "step"
         self.root =  None
-        self.rng = np.random.default_rng() 
+        self.me = PLAYER_1      # our player number, set in StudentAgent.step
+        self.rng = np.random.default_rng()
         # self.root.untried_moves = [] 
         #for mv, child in root_moves:
         #    self.root.children.append(Node(child, parent=self.root, move=mv))
@@ -375,17 +516,19 @@ class MCTS:
         Pieces in reserve
         """
         if (curr.over):
-            return reward_function(curr.winner)
+            return reward_function(curr.winner, self.me)
 
         state = curr.state.copy()
         for _ in range(MAX_DEPTH):
+            if state.ply >= MAX_PLIES:
+                return reward_function(0, self.me)     # turn limit reached: draw
             move = self.rollout_move(state)
             if move is None:
-                return reward_function(state.opponent)
+                return reward_function(state.opponent, self.me)
             state.apply_move(move)
             winner = check_winner(state.board, state.opponent)
             if winner != 0:
-                return reward_function(winner)
+                return reward_function(winner, self.me)
 
 
         score = evaluate_state(state.board, state.reserves, state.player) / SCORE_WEIGHT
@@ -394,24 +537,55 @@ class MCTS:
         return score_to_0_1
 
     def rollout_move(self, state):
+        """Pick the rollout move for the player to move"""
         moves = get_valid_moves(state.board, state.reserves, state.player)
         if not moves:
             return None
 
         player, opponent = state.player, state.opponent
-        owners, _ = top_view(state.board)
+        owners = top_view(state.board)[0].tolist()
 
-        #if move leads to a winning move return it in rollout immediately
-        winning_squares =  complete_line(owners, player)
-        for mv in moves:
-            if mv.dest in winning_squares:
-                test = state.copy()
-                test.apply_move(mv)
-                (_, winner, _) = test.isTerminal()
-                if winner == player:
+        # 1. win at once
+        winning_squares = complete_line(owners, player)
+        if winning_squares:
+            for mv in moves:
+                if mv.dest in winning_squares and self.result_after(state, mv) == player:
                     return mv
 
-        return moves[int(self.rng.integers(len(moves)))]
+        # 2. block: take a square that would complete an opponent line
+        threats = complete_line(owners, opponent)
+        if threats:
+            blocks = [mv for mv in moves if mv.dest in threats]
+            n = len(blocks)
+            if n:
+                first = int(self.rng.integers(n))       # try them in a random order
+                for i in range(n):
+                    mv = blocks[(first + i) % n]
+                    if self.result_after(state, mv) != opponent:
+                        return mv
+
+        # 3. random, but don't lift a piece that uncovers an opponent line (rule 26)
+        for _ in range(4):
+            mv = moves[int(self.rng.integers(len(moves)))]
+            if mv.src is None or not self.uncovers(state.board, mv, opponent) \
+                    or self.result_after(state, mv) != opponent:
+                return mv
+        return mv
+
+    def uncovers(board, mv, opponent):
+        """True if lifting the piece of board move mv shows an opponent piece underneath.
+        Only then can the move hand the opponent a line, so only then is the full check needed."""
+        r, c = mv.src
+        for s in range(mv.size - 1, -1, -1):
+            if board[r, c, s] != EMPTY:
+                return board[r, c, s] == opponent
+        return False
+
+    def result_after(state, mv):
+        """Winner (0, 1 or 2) right after state.player plays mv; the state is not changed."""
+        b, r = copy_state(state.board, state.reserves)
+        apply_fast(b, r, state.player, mv)
+        return check_winner(b, state.player)
         
 
 
@@ -431,7 +605,7 @@ class MCTS:
             state.apply_move(move)
             winner = check_winner(state.board, state.opponent)
             if winner != 0:
-                return reward_function(winner)
+                return reward_function(winner, self.me)
 
         endgame = check_endgame(state.board, state.reserves, state.player, state.ply)
         return endgame[1]
@@ -534,8 +708,8 @@ class State:
         return new_state
 
     def apply_move(self, move):
-        if (not move == None):
-            execute_move(self.board, self.reserves, self.player, move)
+        if move is not None:
+            apply_fast(self.board, self.reserves, self.player, move)   # moves come from get_valid_moves
         tmp = self.player
         self.player = self.opponent
         self.opponent = tmp
