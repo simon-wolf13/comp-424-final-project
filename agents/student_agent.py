@@ -12,7 +12,7 @@ import math
 import traceback
 
 PRUNING_TIME = 0.5
-TIME_BUDGET = 1.6
+TIME_BUDGET = 1.75
 PRUNING = True
 RNG = np.random.default_rng()
 MAX_DEPTH = 15
@@ -73,9 +73,9 @@ def largest_tile_player(player, reserves,owners, sizes, exclude=()):
     return max_size
 
 def complete_line(owners, p):
-    """ Squares that would complete one of player p's lines (p tops every other square of it).
+    """ Squares that would complete one of player p's lines (p tops every other square of it)
         `owners` is the owners grid as nested Python lists (top_view(board)[0].tolist()),
-        which is much faster to index than the numpy array."""
+        which is much faster to index than the numpy array"""
     l = constants.WIN_LENGTH
     winning = set()
     for lines in LINES[l]:
@@ -90,61 +90,81 @@ def complete_line(owners, p):
     return winning
 
 def threat_squares(board, reserves, p):
-    """The squares where player p has a move that wins at once (verified with check_winner,
-    so a move that uncovers an opponent line does not count)."""
+    """All squares where player p has a move that wins at once"""
     candidates = complete_line(top_view(board)[0].tolist(), p)
     if not candidates:
         return set()
     found = set()
     for mv in get_valid_moves(board, reserves, p):
-        if mv.dest in candidates and mv.dest not in found:
-            b, r = copy_state(board, reserves)
-            apply_fast(b, r, p, mv)
-            if check_winner(b, p) == p:
-                found.add(mv.dest)
+        if mv.dest in candidates and mv.dest not in found and winner_after(board, reserves, p, mv) == p:
+            found.add(mv.dest)
     return found
+
+
+
+def play(board, reserves, player, move):
+    """Return copies of board and reserves with `move` played; the originals are not changed"""
+    b, r = copy_state(board, reserves)
+    apply_fast(b, r, player, move)
+    return b, r
+
+
+
+def winner_after(board, reserves, player, move):
+    """Winner (0, 1 or 2) right after `player` plays `move`; the originals are not changed"""
+    b, _ = play(board, reserves, player, move)
+    return check_winner(b, player)
+
+
+def find_winning_move(board, reserves, p, owners=None, moves=None):
+    """A move that wins at once for player p (to move), or None."""
+    if owners is None:
+        owners = top_view(board)[0].tolist()
+    candidates = complete_line(owners, p)
+    if not candidates:
+        return None
+    if moves is None:
+        moves = get_valid_moves(board, reserves, p)
+    for mv in moves:
+        if mv.dest in candidates and winner_after(board, reserves, p, mv) == p:
+            return mv
+    return None
 
 
 def wins_now(board, reserves, p):
     """True if player p (to move) has a move that wins at once."""
-    candidates = complete_line(top_view(board)[0].tolist(), p)
-    if not candidates:
-        return False
-    for mv in get_valid_moves(board, reserves, p):
-        if mv.dest in candidates:
-            b, r = copy_state(board, reserves)
-            apply_fast(b, r, p, mv)
-            if check_winner(b, p) == p:
-                return True
-    return False
+    return find_winning_move(board, reserves, p) is not None
 
 
 def is_forced_win(board, reserves, attacker, deadline):
     """The defender is to move. True if EVERY defender reply leaves the attacker
-    a move that wins at once (a fork: the defender cannot stop both threats).
-    Returns False if the deadline passes before this is proven."""
+    a move that wins at once
+    Returns False if the deadline passes before this is proven"""
     defender = 3 - attacker
     replies = get_valid_moves(board, reserves, defender)
     if not replies:
-        return bool(constants.ALLOW_MOVES)      # no legal move: the defender loses
+        # no legal move: the defender loses
+        return bool(constants.ALLOW_MOVES)
     for mv in replies:
         if time.perf_counter() > deadline:
             return False
-        b, r = copy_state(board, reserves)
-        apply_fast(b, r, defender, mv)
+        b, r = play(board, reserves, defender, mv)
         w = check_winner(b, defender)
+        #the defender wins first
         if w == defender:
-            return False                        # the defender wins first
+            return False
+        #the reply uncovered the attacker's line
         if w == attacker:
-            continue                            # the reply uncovered the attacker's line
+            continue       
+        #this reply stops every threat
         if not wins_now(b, r, attacker):
-            return False                        # this reply stops every threat
+            return False                        
     return True
 
 
 def can_complete_line(player, line, owners, sizes, reserves):
     """True if `player` owns all but one cell of `line` and has a piece (from the reserve,
-    or on the board outside this line) big enough to go on the missing cell."""
+    or on the board outside this line) big enough to go on the missing cell"""
     gap = None
     for (r, c) in line:
         if owners[r][c] != player:
@@ -160,9 +180,9 @@ def can_complete_line(player, line, owners, sizes, reserves):
 
 def score_line(line, owners, sizes,to_move, reserves):
     """ Scores how promising a line is for PLAYER 1 based on 
-        number of tiles, size of tiles, and avaliable tiles.
+        number of tiles, size of tiles, and avaliable tiles
 
-        To match other functions scored using P1 as reference frame.
+        To match other functions scored using P1 as reference frame
     """
     length = len(line)
     p1_pieces = 0
@@ -203,7 +223,7 @@ def score_line(line, owners, sizes,to_move, reserves):
         
 
 def evaluate_state(board, reserves, p_to_move):
-    """Evaluate the state and return a score for the current player.
+    """Evaluate the state and return a score for the current player
     
        Returns score from perspective of player 1"""
 
@@ -229,9 +249,8 @@ def evaluate_state(board, reserves, p_to_move):
 @register_agent("student_agent")          # do not change this string
 class StudentAgent(Agent):
     def __init__(self):
-        ITERATIONS = 100
         """Set up your agent. This runs once per game, before the first move, and must finish
-        within INIT_TIME_LIMIT seconds."""
+        within INIT_TIME_LIMIT seconds"""
         super().__init__()
         self.name = "StudentAgent"
         self.myturns = 0
@@ -241,8 +260,8 @@ class StudentAgent(Agent):
         """Return the Move you want to play.
 
         Takes: board, reserves - your own copies of the current position.
-               player, opponent - your player number (1 or 2) and the other one.
-        Agent.step in agents/agent.py explains each argument and the time limit.
+               player, opponent - your player number (1 or 2) and the other one
+        Agent.step in agents/agent.py explains each argument and the time limit
         """
 
         # PLAN : Use random_agent.py for default policy, we can improve on default policy later. 
@@ -254,47 +273,39 @@ class StudentAgent(Agent):
         # ALLOW_MOVES and WIN_LENGTH (from constants) are the rule flags of this game.
         # helpers.get_valid_moves / check_winner already respect them; your own
         # move generator and evaluation function must too.
-        # TODO: replace with your search. Keep (time.perf_counter() - start) < STEP_TIME_LIMIT - margin.
         ply = 2* self.myturns + (player - 1)
         self.myturns += 1
         self.mcts.me = player   # rewards for draws depend on which player we are
         try:
             current_state = State(board, reserves, player, opponent, ply)
-            if PRUNING:
-                forced_mv, safe_moves = self.root_pruning(current_state, start)
-            else:
-                forced_mv, safe_moves = None, get_valid_moves(board, reserves, player)
 
+            # 1. A move that wins at once, or the only move, is played without searching;
+            #    moves after which the opponent wins at once are removed.
+            forced_mv, safe_moves = self.root_pruning(current_state, start)
             if forced_mv is not None:
                 return forced_mv
-            if safe_moves and PRUNING:
-                # A move that creates threats the opponent cannot all stop wins the game: play it.
+
+            if safe_moves:
+                # 2. A move that creates threats the opponent cannot all stop wins the game: play it.
                 fork_mv = self.find_fork(safe_moves, player, ply)
                 if fork_mv is not None:
                     return fork_mv
-                # Drop moves that let the opponent build such a fork against us.
+                # 3. Drop moves that let the opponent build such a fork against us.
                 safe_moves = self.avoid_opponent_forks(safe_moves, player, ply)
-            if safe_moves:
-                if (self.mcts.root == None):
-                    # If root is none we start tree from scratch
+
+                # 4. MCTS over the remaining moves, re-using the tree from the last turn if possible.
+                if self.mcts.root is None:
                     self.mcts.root = Node(current_state)
                 else:
-                    #print("Current state : \n"  , current_state)
-                    #print("Root state: \n"  , self.mcts.root.state)
-                    #print("Root move: " , self.mcts.root.move)
-                    #print("Root children : ", len(self.mcts.root.children))
                     self.mcts.find_state(current_state)
-                # mcts = MCTS(root_state, safe_moves).Tree_policy(time_limit=start + TIME_BUDGET)
-                move = self.mcts.get_move(safe_moves, time_limit = start + TIME_BUDGET)
-                return move
+                return self.mcts.get_move(safe_moves, time_limit = start + TIME_BUDGET)
         except Exception as e:
             traceback.print_exc()
-            return random_move(board, reserves, player)
         return random_move(board, reserves, player)
 
 
     def root_pruning(self, state, start):
-        """Prune the root node the MCTS tree by removing children that are losing moves for the current player."""
+        """Prune the root node the MCTS tree by removing children that are losing moves for the current player"""
         moves = get_valid_moves(state.board, state.reserves, state.player)
         if not moves:
             return None, []
@@ -323,7 +334,7 @@ class StudentAgent(Agent):
                 safe.extend(candidate_moves[i:])
                 print("pruning timed out after", i, "of", len(candidate_moves), "moves")
                 break
-            if not self.opponent_wins_next(child):
+            if not wins_now(child.board, child.reserves, child.player):
                 safe.append((mv, child))
 
         if not safe:
@@ -333,7 +344,7 @@ class StudentAgent(Agent):
 
 
     def find_fork(self, safe_moves, player, ply):
-        """Return a safe move after which we win by force, or None. Moves that create more threats are tried first."""
+        """Return a safe move after which we win by force, or None. Moves that create more threats are tried first"""
         # We must still be able to win before the turn limit: our move, their reply, our win.
         if ply + 2 >= MAX_PLIES:
             return None
@@ -356,7 +367,7 @@ class StudentAgent(Agent):
     def avoid_opponent_forks(self, safe_moves, player, ply):
         """Remove moves after which the opponent has a reply that forks us (creates at least two
         winning squares that we cannot all stop). If every move allows a fork, or the time runs
-        out, the moves not proven bad are kept."""
+        out, the moves not proven bad are kept"""
         opponent = 3 - player
         if ply + 3 >= MAX_PLIES:
             return safe_moves
@@ -372,7 +383,7 @@ class StudentAgent(Agent):
 
     def opponent_can_fork(self, state, opponent, deadline):
         """state: the position after our move, opponent to move. True if some opponent reply
-        creates two or more winning squares and leaves us no defence."""
+        creates two or more winning squares and leaves us no defence"""
         me = 3 - opponent
         for mv in get_valid_moves(state.board, state.reserves, opponent):
             if time.perf_counter() > deadline:
@@ -393,21 +404,6 @@ class StudentAgent(Agent):
                 return True
         return False
 
-    def opponent_wins_next(self, state):
-        """Check if the opponent can win in their next move."""
-        p = state.player #from perspective of the opponent
-        # Only a move onto a square that completes one of their lines can win at once.
-        winning_squares = complete_line(top_view(state.board)[0].tolist(), p)
-        if not winning_squares:
-            return False
-        for opponent_move in get_valid_moves(state.board, state.reserves, p):
-            if opponent_move.dest not in winning_squares:
-                continue
-            b,r  = copy_state(state.board, state.reserves)
-            apply_fast(b, r, p, opponent_move)
-            if check_winner(b,p) == p:
-                return True
-        return False
 
         
 class MCTS:
@@ -416,7 +412,7 @@ class MCTS:
         # root init is done in "step"
         self.root =  None
         self.me = PLAYER_1      # our player number, set in StudentAgent.step
-        self.rng = np.random.default_rng()
+        self.rng = RNG
         # self.root.untried_moves = [] 
         #for mv, child in root_moves:
         #    self.root.children.append(Node(child, parent=self.root, move=mv))
@@ -433,7 +429,6 @@ class MCTS:
     def prune_root(self, allowed):
         root = self.root
         root.get_untried_moves()
-
         root.untried_moves = [mv for mv in root.untried_moves if mv in allowed]
 
         kept_children = []
@@ -455,10 +450,8 @@ class MCTS:
             self.backpropagate(curr, result)
             iterations += 1
     
-        #print("tree size", self.root.count_nodes())
         best_move_node = self.select_best_move()
         self.set_new_root(best_move_node)
-        #print(" iterations", iterations)
 
         return best_move_node.move
 
@@ -509,7 +502,6 @@ class MCTS:
 
     
     def truncated_rollout(self, curr):
-        #TODO : Implement and test
         """Rollout strategy with eval function after a couple of moves played. Eval function needs to account for : 
         pieces in a row
         Covered pieces
@@ -537,20 +529,19 @@ class MCTS:
         return score_to_0_1
 
     def rollout_move(self, state):
-        """Pick the rollout move for the player to move"""
-        moves = get_valid_moves(state.board, state.reserves, state.player)
+        """Pick the rollout move for the player to move:"""
+        board, reserves = state.board, state.reserves
+        moves = get_valid_moves(board, reserves, state.player)
         if not moves:
             return None
 
         player, opponent = state.player, state.opponent
-        owners = top_view(state.board)[0].tolist()
+        owners = top_view(board)[0].tolist()
 
         # 1. win at once
-        winning_squares = complete_line(owners, player)
-        if winning_squares:
-            for mv in moves:
-                if mv.dest in winning_squares and self.result_after(state, mv) == player:
-                    return mv
+        mv = find_winning_move(board, reserves, player, owners, moves)
+        if mv is not None:
+            return mv
 
         # 2. block: take a square that would complete an opponent line
         threats = complete_line(owners, opponent)
@@ -561,17 +552,20 @@ class MCTS:
                 first = int(self.rng.integers(n))       # try them in a random order
                 for i in range(n):
                     mv = blocks[(first + i) % n]
-                    if self.result_after(state, mv) != opponent:
+                    if winner_after(board, reserves, player, mv) != opponent:
                         return mv
 
         # 3. random, but don't lift a piece that uncovers an opponent line (rule 26)
         for _ in range(4):
             mv = moves[int(self.rng.integers(len(moves)))]
-            if mv.src is None or not self.uncovers(state.board, mv, opponent) \
-                    or self.result_after(state, mv) != opponent:
+            if mv.src is None or not self.uncovers(board, mv, opponent) \
+                    or winner_after(board, reserves, player, mv) != opponent:
                 return mv
         return mv
 
+
+    
+    @staticmethod
     def uncovers(board, mv, opponent):
         """True if lifting the piece of board move mv shows an opponent piece underneath.
         Only then can the move hand the opponent a line, so only then is the full check needed."""
@@ -581,34 +575,8 @@ class MCTS:
                 return board[r, c, s] == opponent
         return False
 
-    def result_after(state, mv):
-        """Winner (0, 1 or 2) right after state.player plays mv; the state is not changed."""
-        b, r = copy_state(state.board, state.reserves)
-        apply_fast(b, r, state.player, mv)
-        return check_winner(b, state.player)
         
 
-
-
-    
-
-    def random_rollout(self, curr):
-        """plays random moves for both sides until we reach the end of a game, returns the winning player's number"""
-        state = curr.state.copy()
-        for i in range(100 - state.ply):
-            # Bad, random move checks all available moves, very expensive
-            move = random_move(state.board, state. reserves, state.player, self.rng)
-
-            if move is None:
-                return state.opponent # Player to move has no legal moves => they lost
-
-            state.apply_move(move)
-            winner = check_winner(state.board, state.opponent)
-            if winner != 0:
-                return reward_function(winner, self.me)
-
-        endgame = check_endgame(state.board, state.reserves, state.player, state.ply)
-        return endgame[1]
 
 
 class Node:
@@ -620,11 +588,8 @@ class Node:
         self.parent  : Node = parent
         self.move = move
         self.children :list [Node]= []
-        self.score = 0
         self.wins = 0
         self.visits = 0
-        # TODO : Get rid of this, a new rng for every node is crazy expensive, use one for MCTS and pass maybe, or a global one. Just not a new one every time.
-        self.rng = RNG
 
         self._winner = None
         self._over = None
@@ -658,7 +623,7 @@ class Node:
 
     def expand(self):
         """Creates a new node with an untried move from state, returns it"""
-        i = int(self.rng.integers(0, len(self.untried_moves)))
+        i = int(RNG.integers(0, len(self.untried_moves)))
         move = self.untried_moves.pop(i)
         new_state = self.state.copy()
         new_state.apply_move(move)
@@ -692,7 +657,7 @@ class State:
         """Checks if two State objects are functionaly identical"""
         # Needed for checking if we are in the right state when changing the root
         if not isinstance(other, State):
-            raise NotImplemented
+            return NotImplemented
         return (
             self.player == other.player
             and np.array_equal(self.board, other.board)
@@ -715,21 +680,3 @@ class State:
         self.opponent = tmp
         self.ply +=1
 
-    def isTerminal(self):
-        """returns True if this state corresponds to the end of the game"""
-        return check_endgame(self.board, self.reserves, self.player, self.ply)
-
-
-
-
-
-
-        
-            
-               
-
-
-
-        
-
-        
